@@ -5,15 +5,17 @@ production).  Django exposes only signed-release metadata; it never serves a
 secret or accepts a client supplied download URL.
 """
 
+import os
 import re
 from dataclasses import dataclass
-from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
+
+from . import hiue_policy
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -59,16 +61,15 @@ class AndroidRelease:
             getattr(settings, "BIZMANAGER_ANDROID_RELEASE_PUBLISHED_AT", "")
         ).strip()
 
-        parsed_url = urlsplit(download_url)
+        try:
+            hiue_policy.https_host(download_url)
+        except hiue_policy.PolicyError as error:
+            raise ImproperlyConfigured("Invalid Android release URL.") from error
         if (
             version_code < 1
             or minimum_version_code < 1
             or minimum_version_code > version_code
             or not version_name
-            or parsed_url.scheme != "https"
-            or not parsed_url.netloc
-            or parsed_url.username is not None
-            or parsed_url.password is not None
             or not _SHA256_RE.fullmatch(sha256)
         ):
             raise ImproperlyConfigured(
@@ -121,20 +122,65 @@ def android_release(request):
             status=503,
         )
 
-    return _response(
-        {
-            "ok": True,
-            "platform": "android",
-            "channel": "apk",
-            "enabled": True,
-            "release": {
-                "versionName": release.version_name,
-                "versionCode": release.version_code,
-                "minimumVersionCode": release.minimum_version_code,
-                "downloadUrl": release.download_url,
-                "sha256": release.sha256,
-                "releaseNotes": release.release_notes,
-                "publishedAt": release.published_at,
-            },
-        }
+    full, _, plans = _delivery(release)
+    data = {
+        "versionName": release.version_name,
+        "versionCode": release.version_code,
+        "minimumVersionCode": release.minimum_version_code,
+        "downloadUrl": release.download_url,
+        "sha256": release.sha256,
+        "releaseNotes": release.release_notes,
+        "publishedAt": release.published_at,
+    }
+    if full is not None:
+        data["fullBytes"] = full
+    base = hiue_policy.requested_base(request.GET)
+    for plan in plans:
+        if plan.base == base:
+            data["delta"] = plan.envelope()
+            break
+    return _response({"ok": True, "platform": "android", "channel": "apk",
+                      "enabled": True, "release": data})
+
+
+def _delivery(release):
+    # Explicit deployment environment. Never fetch a key or URL from a client.
+    raw_size = os.environ.get("BIZMANAGER_ANDROID_APK_BYTES", "")
+    try:
+        full = hiue_policy.positive(raw_size, hiue_policy.MAX)
+    except hiue_policy.PolicyError:
+        full = None
+    status, plans = hiue_policy.evaluate(
+        enabled=os.environ.get("BIZMANAGER_HIUE_ENABLED", "0"),
+        raw=os.environ.get("BIZMANAGER_HIUE_POLICY_JSON", ""),
+        der_b64=os.environ.get("BIZMANAGER_HIUE_PUBLIC_KEY_DER_B64", ""),
+        fingerprint=os.environ.get("BIZMANAGER_HIUE_PUBLIC_KEY_SHA256", ""),
+        hosts=os.environ.get("BIZMANAGER_HIUE_ALLOWED_HOSTS", ""),
+        target=release.version_code, target_hash=release.sha256, full_bytes=full,
     )
+    return full, status, plans
+
+
+@never_cache
+@require_GET
+def release_diagnostics(request):
+    """Authenticated, read-only control-plane status; no environment values exposed."""
+    user = getattr(request, "user", None)
+    if user is None or not user.is_authenticated:
+        return _response({"ok": False, "code": "authentication_required"}, status=401)
+    if not user.is_active or not getattr(user, "is_platform_admin", False):
+        return _response({"ok": False, "code": "platform_admin_required"}, status=403)
+    if not getattr(settings, "BIZMANAGER_ANDROID_UPDATE_ENABLED", False):
+        return _response({"ok": True, "releaseEnabled": False, "deltaStatus": "disabled"})
+    try:
+        release = AndroidRelease.from_settings()
+    except ImproperlyConfigured:
+        return _response({"ok": False, "code": "release_metadata_unavailable"}, status=503)
+    full, state, plans = _delivery(release)
+    return _response({"ok": True, "releaseEnabled": True,
+                      "versionCode": release.version_code,
+                      "minimumVersionCode": release.minimum_version_code,
+                      "fullBytes": full, "deltaStatus": state,
+                      "eligibleBaseVersions": sorted(p.base for p in plans),
+                      "deliveryControl": "deployment_configuration",
+                      "publishingAllowed": False})

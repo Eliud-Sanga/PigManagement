@@ -23,6 +23,7 @@ app_name = "mobile_api"
 urlpatterns = [
     path("platform/overview/", platform_views.overview, name="platform_overview"),
     path("platform/tools/", platform_views.tools, name="platform_tools"),
+    path("platform/releases/diagnostics/", app_update_views.release_diagnostics, name="platform_release_diagnostics"),
     path("platform/security/", platform_security_views.detail, name="platform_security"),
     path("platform/security/update/", platform_security_views.update, name="platform_security_update"),
     path("platform/policy-overview/", platform_security_views.policy_overview, name="platform_policy_overview"),
